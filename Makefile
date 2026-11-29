@@ -144,6 +144,22 @@ run-win10: _log_sync
 	qemu-system-x86_64 -cdrom build/vmbr.iso -drive file=$(WIN10_IMG),format=qcow2,index=0,media=disk -boot d -m 8G -smp $(WIN10_SMP) -enable-kvm -cpu host -machine smm=off -serial stdio -no-reboot -usb -device usb-tablet -device usb-kbd -display gtk -d cpu_reset 2>&1 | tee /tmp/vmbr_last_run.log
 .PHONY: run-win10
 
+# Like `run-win10`, but with a GDB stub on :1234 so you can attach from
+# another terminal and debug VMBR's exit path while Windows is running:
+#   Terminal A:  make debug-win10
+#   Terminal B:  gdb build/vmbr.bin
+#                (gdb) target remote :1234
+#                (gdb) break handleIoInstruction
+#                (gdb) break reinjectInterruptedEvent
+#                (gdb) break haltForever
+#                (gdb) c
+# No `-S` - Windows boots normally; attach at your leisure. The symbols
+# in build/vmbr.bin cover VMBR's own code; the guest's own Windows code
+# shows as raw addresses only (no PDBs).
+debug-win10: _log_sync
+	qemu-system-x86_64 -cdrom build/vmbr.iso -drive file=$(WIN10_IMG),format=qcow2,index=0,media=disk -boot d -m 8G -smp $(WIN10_SMP) -enable-kvm -cpu host -machine smm=off -serial stdio -no-reboot -usb -device usb-tablet -device usb-kbd -display gtk -s -d cpu_reset 2>&1 | tee /tmp/vmbr_last_run.log
+.PHONY: debug-win10
+
 # Boot the Windows installer ISO against the installed Windows qcow2, NO
 # VMBR in the loop. Lets you reach WinRE "Repair your computer" ->
 # Troubleshoot -> Advanced -> Command Prompt to clear the "boot keeps
