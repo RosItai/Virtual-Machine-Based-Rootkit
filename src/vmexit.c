@@ -262,6 +262,45 @@ static uint64_t guestLinearToPhysical(uint64_t linear) {
     return (entry & 0x000FFFFFFFFFF000ULL) | (linear & 0xFFFULL);
 }
 
+/* One global spinlock serialising every host-side port access taken on
+ * behalf of a guest I/O exit. Not a performance crutch - a correctness
+ * fix.
+ *
+ * Legacy stateful ports like PCI config (0xCF8/0xCFC) and the IDE task-
+ * file registers (0x1F0-0x1F7, 0x170-0x177) are modal: a first OUT
+ * selects a target (which PCI register, which IDE drive/LBA), a second
+ * access then uses it. Windows holds a guest-side lock across those
+ * sequences, but each of its instructions causes its own VM exit.
+ * Between vCPU A's exit for the first OUT and A's exit for the second,
+ * vCPU B on another host core can exit on the same port and VMBR's
+ * passthrough `in`/`out` instructions run concurrently on the shared
+ * host port - B's write clobbers the target A just selected, and A's
+ * follow-up access reads/writes B's state instead. The data returned
+ * to A is then wrong, and Windows uses the garbage seconds to minutes
+ * later as PAGE_FAULT_IN_NONPAGED_AREA, KERNEL_MODE_HEAP_CORRUPTION,
+ * etc. (Also the mechanism VERBOSE_LOG / DEBUG_PORT_IO / DEBUG_INT13
+ * accidentally fixed: each logInfo takes a global serial-write lock
+ * for ms per line, which fences out other vCPUs for long enough that
+ * the race practically never closes.)
+ *
+ * One coarse lock across the whole handler matches the behaviour the
+ * log fence gave us, at tens of cycles per I/O instead of ms. Narrower
+ * scoping (only stateful port ranges, per-channel locks for IDE) is a
+ * later optimisation; this is the minimum serialisation that makes
+ * guest-side port I/O sequences atomic from the host's point of view.
+ * 0 = free, 1 = held. */
+static volatile uint32_t portIoLock = 0;
+
+static inline void acquirePortIoLock(void) {
+    while (__sync_lock_test_and_set(&portIoLock, 1)) {
+        __asm__ volatile("pause");
+    }
+}
+
+static inline void releasePortIoLock(void) {
+    __sync_lock_release(&portIoLock);
+}
+
 /* REP INS / REP OUTS emulation. The exit qualification gives us port,
  * direction, and operand size; the rest (count, address, direction flag,
  * ES base) comes from the guest's register and VMCS state.
@@ -291,19 +330,23 @@ static uint64_t guestLinearToPhysical(uint64_t linear) {
  * Interrupts are off throughout VM-exit handling (vmexit_entry.asm keeps
  * IF clear), so these REP sequences can't be interrupted. */
 static inline void hostRepIn(uint16_t port, void *dst, uint64_t count, uint32_t bytes) {
+    acquirePortIoLock();
     switch (bytes) {
     case 1: __asm__ volatile("cld; rep insb" : "+D"(dst), "+c"(count) : "d"(port) : "memory"); break;
     case 2: __asm__ volatile("cld; rep insw" : "+D"(dst), "+c"(count) : "d"(port) : "memory"); break;
     case 4: __asm__ volatile("cld; rep insl" : "+D"(dst), "+c"(count) : "d"(port) : "memory"); break;
     }
+    releasePortIoLock();
 }
 
 static inline void hostRepOut(uint16_t port, const void *src, uint64_t count, uint32_t bytes) {
+    acquirePortIoLock();
     switch (bytes) {
     case 1: __asm__ volatile("cld; rep outsb" : "+S"(src), "+c"(count) : "d"(port) : "memory"); break;
     case 2: __asm__ volatile("cld; rep outsw" : "+S"(src), "+c"(count) : "d"(port) : "memory"); break;
     case 4: __asm__ volatile("cld; rep outsl" : "+S"(src), "+c"(count) : "d"(port) : "memory"); break;
     }
+    releasePortIoLock();
 }
 
 /* If the guest set DF (direction = decrement), fall back to a slower
@@ -422,11 +465,13 @@ static void handleIoInstruction(VmExitContext *ctx) {
              * reboots exercise the same path and used to wedge here. */
             logInfo("guest requested hardware reset via port 0x%x (val=0x%x, %u byte) - forwarding\n",
                     port, val, bytes);
+            acquirePortIoLock();
             switch (bytes) {
             case 1: __asm__ volatile("outb %b0, %w1" : : "a"((uint8_t) val), "Nd"(port)); break;
             case 2: __asm__ volatile("outw %w0, %w1" : : "a"((uint16_t)val), "Nd"(port)); break;
             case 4: __asm__ volatile("outl %k0, %w1" : : "a"((uint32_t)val), "Nd"(port)); break;
             }
+            releasePortIoLock();
             /* The OUT above triggers QEMU's reset path, which with
              * -no-reboot exits the process before control returns here.
              * If we do return (no -no-reboot, or a port the host didn't
@@ -456,12 +501,16 @@ static void handleIoInstruction(VmExitContext *ctx) {
          * and a logInfo per exit (lock + format + ~100us at 115200 baud)
          * burned through the 100ms DPC watchdog budget - same bugcheck
          * the first REP-INS emulator produced. Guard the chatter behind
-         * DEBUG_PORT_IO so it can come back on demand. */
+         * DEBUG_PORT_IO so it can come back on demand. The portIoLock
+         * keeps this host OUT from interleaving with another vCPU's OUT
+         * to the same stateful port - see the lock's comment above. */
+        acquirePortIoLock();
         switch (bytes) {
         case 1: __asm__ volatile("outb %b0, %w1" : : "a"((uint8_t) val), "Nd"(port)); break;
         case 2: __asm__ volatile("outw %w0, %w1" : : "a"((uint16_t)val), "Nd"(port)); break;
         case 4: __asm__ volatile("outl %k0, %w1" : : "a"((uint32_t)val), "Nd"(port)); break;
         }
+        releasePortIoLock();
 #if DEBUG_PORT_IO
         if (!(port == 0xCF8 && bytes == 4)) {
             logInfo("guest OUT port=0x%x val=0x%x (%uB) - passing through\n",
@@ -481,11 +530,13 @@ static void handleIoInstruction(VmExitContext *ctx) {
          * corrupted the guest's data structures and surfaced hours later
          * as `KERNEL_MODE_HEAP_CORRUPTION`. */
         uint32_t val = 0;
+        acquirePortIoLock();
         switch (bytes) {
         case 1: { uint8_t  b; __asm__ volatile("inb %w1, %b0" : "=a"(b) : "Nd"(port)); val = b; } break;
         case 2: { uint16_t w; __asm__ volatile("inw %w1, %w0" : "=a"(w) : "Nd"(port)); val = w; } break;
         case 4: { uint32_t d; __asm__ volatile("inl %w1, %k0" : "=a"(d) : "Nd"(port)); val = d; } break;
         }
+        releasePortIoLock();
         switch (bytes) {
         case 1: ctx->registers->rax = (ctx->registers->rax & ~0xFFULL)   | (uint64_t)(uint8_t)val;  break;
         case 2: ctx->registers->rax = (ctx->registers->rax & ~0xFFFFULL) | (uint64_t)(uint16_t)val; break;
@@ -756,17 +807,7 @@ static void reportFatalExit(VmExitContext *ctx, const char *what) {
  * The dispatcher
  * =================================================================== */
 
-void handleVmExit(GuestRegisters *regs) {
-    VmExitContext context;
-    VmExitContext *ctx = &context;
-    captureVmExitContext(ctx, regs);
-
-    /* Entry-failure (VM_EXIT_REASON bit 31) means the guest never ran,
-     * so resuming would just fail the same way. */
-    if (ctx->entryFailure) {
-        reportFatalExit(ctx, "VM-entry failed");
-    }
-
+static void dispatchVmExit(VmExitContext *ctx) {
     switch (ctx->exitReason) {
     /* --- Unconditional exits --- */
     case EXIT_REASON_CPUID:
@@ -917,5 +958,78 @@ void handleVmExit(GuestRegisters *regs) {
     default:
         reportFatalExit(ctx, "unhandled VM exit");
         return;
+    }
+}
+
+/* Re-inject an event that was being delivered through the guest IDT
+ * when the exit interrupted it.
+ *
+ * When a VM exit fires while the CPU is in the middle of delivering an
+ * interrupt or exception (an exception during IDT delivery, an NMI
+ * mid-interrupt, a page fault on an IDT or stack push), VMX reports
+ * the vector/type/error code in IDT_VECTORING_INFO_FIELD. The event
+ * was CONSUMED from the virtual interrupt source but never delivered
+ * to guest code - if we don't re-inject it on VM entry, it's silently
+ * dropped.
+ *
+ * In practice the lost events are things Windows cannot miss: timer
+ * ticks (schedulers freeze), IPIs (TLB shootdowns stall), device IRQ
+ * completions (drivers hang in pending I/O). The damage is sporadic
+ * and surfaces minutes later wherever the guest next waits on a
+ * never-arriving signal - CRITICAL_PROCESS_DIED when a userspace
+ * server eventually hits an unrecoverable path, hangs when a kernel
+ * worker thread never wakes. Hard to pin, cheap to fix.
+ *
+ * Interaction with handlers that inject their own event (e.g. #UD on
+ * a VMX instruction from the guest): the handler's injection wins and
+ * the interrupted event is dropped - two events can't ride one entry.
+ * That's rare enough to accept; the alternative (queue the second,
+ * deliver it on the following exit) adds state per-vCPU for a loss
+ * that mostly affects a probing guest. */
+static void reinjectInterruptedEvent(VmExitContext *ctx) {
+    if (!(ctx->idtVectoringInfo & INTR_INFO_VALID)) {
+        return;
+    }
+    if ((uint32_t)vmread(VM_ENTRY_INTR_INFO_FIELD) & INTR_INFO_VALID) {
+        return;
+    }
+    vmwrite(VM_ENTRY_INTR_INFO_FIELD, ctx->idtVectoringInfo);
+    if (ctx->idtVectoringInfo & INTR_INFO_DELIVER_ERROR_CODE) {
+        vmwrite(VM_ENTRY_EXCEPTION_ERROR_CODE, ctx->idtVectoringErrorCode);
+    }
+    /* Software-interrupt / software-exception injections (INT n, INT3,
+     * INTO) carry the instruction length separately on entry; hardware
+     * events (external interrupt, NMI, hardware exception) don't need
+     * it. Re-use the exit's instruction length - the instruction that
+     * raised the software event and was interrupted mid-delivery is
+     * the same one. */
+    uint32_t type = ctx->idtVectoringInfo & INTR_TYPE_MASK;
+    if (type == INTR_TYPE_SOFTWARE_INTERRUPT ||
+        type == INTR_TYPE_PRIVILEGED_SOFTWARE_EXCEPT ||
+        type == INTR_TYPE_SOFTWARE_EXCEPTION) {
+        vmwrite(VM_ENTRY_INSTRUCTION_LEN, ctx->instructionLength);
+    }
+}
+
+void handleVmExit(GuestRegisters *regs) {
+    VmExitContext context;
+    VmExitContext *ctx = &context;
+    captureVmExitContext(ctx, regs);
+
+    /* Entry-failure (VM_EXIT_REASON bit 31) means the guest never ran,
+     * so resuming would just fail the same way. */
+    if (ctx->entryFailure) {
+        reportFatalExit(ctx, "VM-entry failed");
+    }
+
+    dispatchVmExit(ctx);
+
+    /* INIT and SIPI are reset-like events; any in-flight interrupt
+     * from before them is defined to be discarded, so re-injection
+     * would re-raise state the guest just agreed to forget. Every
+     * other exit path wants the interrupted event delivered. */
+    if (ctx->exitReason != EXIT_REASON_INIT_SIGNAL &&
+        ctx->exitReason != EXIT_REASON_SIPI) {
+        reinjectInterruptedEvent(ctx);
     }
 }

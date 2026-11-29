@@ -216,10 +216,13 @@
 #define CR_ACCESS_TYPE_LMSW        3u
 
 /* --- VM-entry interruption information (for event injection) --- */
-#define INTR_TYPE_EXTERNAL_INTERRUPT (0u << 8)
-#define INTR_TYPE_NMI                (2u << 8)
-#define INTR_TYPE_HARDWARE_EXCEPTION (3u << 8)
-#define INTR_TYPE_SOFTWARE_INTERRUPT (4u << 8)
+#define INTR_TYPE_EXTERNAL_INTERRUPT         (0u << 8)
+#define INTR_TYPE_NMI                        (2u << 8)
+#define INTR_TYPE_HARDWARE_EXCEPTION         (3u << 8)
+#define INTR_TYPE_SOFTWARE_INTERRUPT         (4u << 8)
+#define INTR_TYPE_PRIVILEGED_SOFTWARE_EXCEPT (5u << 8)
+#define INTR_TYPE_SOFTWARE_EXCEPTION         (6u << 8)
+#define INTR_TYPE_MASK                       (7u << 8)
 #define INTR_INFO_DELIVER_ERROR_CODE (1u << 11)
 #define INTR_INFO_VALID              (1u << 31)
 
