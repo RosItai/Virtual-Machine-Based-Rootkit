@@ -251,11 +251,11 @@ tools/install_windows.sh
 # down from inside the VM, then close QEMU.
 
 # 2. Boot that installed disk UNDER VMBR:
-make run-win10        # 4-way SMP, 8 GB, headless, serial log to stdout
-make run-win10-gui    # same + the VGA window so you can see the desktop
+make run-win10        # 4-way SMP, 8 GB, GUI window + serial log to stdout
+make run-win10 log    # same + VERBOSE_LOG/DEBUG_INT13/DEBUG_PORT_IO on
 ```
 
-Both default to `SMP=4` (override with e.g. `make run-win10 SMP=2`) and look
+Defaults to `SMP=4` (override with e.g. `make run-win10 SMP=2`) and looks
 for `Win10/win10.qcow2` next to the Makefile. If an earlier VMBR crash left
 Windows stuck in "Preparing Automatic Repair" on every subsequent boot,
 `make fix-win10-bcd` boots the Windows install ISO against your qcow2 (no

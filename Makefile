@@ -106,47 +106,43 @@ DISK_FMT ?= raw
 MEM      ?= 2G
 SMP      ?= 1
 
-# Shortcut: boot the real Windows 10 install under VMBR with SMP enabled.
-# Lives beside `run` so the full qemu command stays in one place - this
-# just forwards to `run` with the Win10 image/format/RAM baked in and SMP
-# defaulting to 4 (override on the command line if you want a different
-# count). Keeps the long `DISK_IMG=... DISK_FMT=qcow2 MEM=8G` form out of
-# day-to-day use.
+# `log` is a modifier target. Add it to any run goal to turn on the
+# three verbose debug flags (VERBOSE_LOG, DEBUG_INT13, DEBUG_PORT_IO):
+#   make run              quiet, serial-only, test disk
+#   make run log          verbose, serial-only, test disk
+#   make run-win10        quiet, GUI window, Win10 at 4 vCPUs / 8 GB
+#   make run-win10 log    verbose, GUI window, Win10
+# Make rejects `--log`/`-l`-style option names as goals (they're parsed
+# as Make's own options), so the keyword is bare.
+LOG_FLAGS := -DVERBOSE_LOG=1 -DDEBUG_INT13=1 -DDEBUG_PORT_IO=1
+ifneq ($(filter log,$(MAKECMDGOALS)),)
+_RUN_LOG_FLAGS := $(LOG_FLAGS)
+else
+_RUN_LOG_FLAGS :=
+endif
+log: ; @:
+.PHONY: log
+
+# Sync the three log-sensitive objects with whether `log` is on, then
+# relink the ISO. Prelude to every run* target so the ISO always matches
+# the requested logging mode without a `make clean`.
+_log_sync:
+	@$(MAKE) -B build/debug.o build/hooks.o build/vmexit.o EXTRA_CFLAGS="$(_RUN_LOG_FLAGS)" >/dev/null
+	@$(MAKE) build/vmbr.iso EXTRA_CFLAGS="$(_RUN_LOG_FLAGS)" >/dev/null
+.PHONY: _log_sync
+
 WIN10_IMG ?= $(abspath Win10/win10.qcow2)
-
-# Four explicit targets, picked by how chatty you want the serial log:
-#   run-win10        /  run-win10-gui      - silent: no INT 13h, no port I/O
-#   run-win10-log    /  run-win10-gui-log  - verbose: both logs on
-# SIPI/INIT lines, guest-hook installation lines, EPT hiding, VMCS init
-# and every error/fatal message print in all four - DEBUG_INT13 /
-# DEBUG_PORT_IO control only the two bulk categories that eclipse the
-# rest of the log at Windows boot speed (and that historically burned
-# through the guest's 100ms DPC watchdog). The verbose targets recompile
-# just hooks.o and vmexit.o with -B so toggling takes effect without a
-# full `make clean`.
+# SMP=1 is the Makefile default, but Windows wants more than one CPU
+# to be interesting - so run-win10 promotes a default or explicit 1 up
+# to 4. Pass SMP=2/8/etc. to get those literally.
 WIN10_SMP := $(if $(filter-out 1,$(SMP)),$(SMP),4)
-define RUN_WIN10
-	$(MAKE) -B build/debug.o build/hooks.o build/vmexit.o EXTRA_CFLAGS="$(2)" >/dev/null
-	$(MAKE) $(1) EXTRA_CFLAGS="$(2)" DISK_IMG=$(WIN10_IMG) DISK_FMT=qcow2 MEM=8G SMP=$(WIN10_SMP)
-endef
+WIN10_INSTALL_ISO ?= $(abspath Win10/Windows.iso)
 
-# -log adds the per-port, per-INT-13h and the whole progress stream
-# (logInfo / logSection). Without -log, logInfo/logSection are compile-
-# time no-ops - the serial console shows only the big ASCII banner plus
-# any genuine error line.
-WIN10_LOG_FLAGS := -DVERBOSE_LOG=1 -DDEBUG_INT13=1 -DDEBUG_PORT_IO=1
-
-run-win10:
-	$(call RUN_WIN10,run,)
-
-run-win10-gui:
-	$(call RUN_WIN10,run-gui,)
-
-run-win10-log:
-	$(call RUN_WIN10,run,$(WIN10_LOG_FLAGS))
-
-run-win10-gui-log:
-	$(call RUN_WIN10,run-gui,$(WIN10_LOG_FLAGS))
+# Windows 10 under VMBR, GUI window, 8 GB, 4 vCPUs by default. Add `log`
+# for the verbose serial stream.
+run-win10: _log_sync
+	qemu-system-x86_64 -cdrom build/vmbr.iso -drive file=$(WIN10_IMG),format=qcow2,index=0,media=disk -boot d -m 8G -smp $(WIN10_SMP) -enable-kvm -cpu host -machine smm=off -serial stdio -no-reboot -usb -device usb-tablet -device usb-kbd -display gtk -d cpu_reset 2>&1 | tee /tmp/vmbr_last_run.log
+.PHONY: run-win10
 
 # Boot the Windows installer ISO against the installed Windows qcow2, NO
 # VMBR in the loop. Lets you reach WinRE "Repair your computer" ->
@@ -157,11 +153,10 @@ run-win10-gui-log:
 #   bcdedit /set {default} bootstatuspolicy IgnoreAllFailures
 # Then close the window, and plain `make run-win10` will boot straight
 # into Windows again instead of looping on Automatic Repair.
-WIN10_INSTALL_ISO ?= $(abspath Win10/Windows.iso)
 fix-win10-bcd:
 	qemu-system-x86_64 -cdrom $(WIN10_INSTALL_ISO) -drive file=$(WIN10_IMG),format=qcow2,index=0,media=disk -boot d -m 4G -smp 2 -enable-kvm -cpu host -machine smm=off -usb -device usb-tablet -device usb-kbd -display gtk
 
-run: build
+run: _log_sync
 	qemu-system-x86_64 -cdrom build/vmbr.iso -drive file=$(DISK_IMG),format=$(DISK_FMT),index=0,media=disk -boot d -m $(MEM) -smp $(SMP) -enable-kvm -cpu host -machine smm=off -nographic -no-reboot -d cpu_reset 2>&1 | tee /tmp/vmbr_last_run.log
 
 # Like `run`, but with the VGA window open so the guest's screen is visible
@@ -171,7 +166,7 @@ run: build
 # flowing to the current terminal unbuffered (a `-serial file:X` first try
 # buffered the file and lost every pre-crash byte); the tee below also
 # saves a copy for later.
-run-gui: build
+run-gui: _log_sync
 	qemu-system-x86_64 -cdrom build/vmbr.iso -drive file=$(DISK_IMG),format=$(DISK_FMT),index=0,media=disk -boot d -m $(MEM) -smp $(SMP) -enable-kvm -cpu host -machine smm=off -serial stdio -no-reboot -usb -device usb-tablet -device usb-kbd -display gtk -d cpu_reset 2>&1 | tee /tmp/vmbr_last_run.log
 
 # "debug" boots QEMU paused (-S) with a GDB stub open on port 1234 (-s),
