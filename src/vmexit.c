@@ -410,9 +410,27 @@ static void handleIoInstruction(VmExitContext *ctx) {
             (port == 0xCF9 && (val & 0x04u));        /* PCI system reset   */
 
         if (isReset) {
-            logError("GUEST HARDWARE RESET via port 0x%x (val=0x%x, %u byte)\n",
-                     port, val, bytes);
-            dumpVmcsState();
+            /* Guest asked the platform to reboot (Start -> Restart writes
+             * 0xFE to KBC port 0x64). Forward the OUT to the real port so
+             * QEMU sees it; with `-no-reboot` QEMU exits cleanly and the
+             * user re-runs `make run-win10`, without it the whole VM
+             * resets and VMBR comes back up and relaunches the guest.
+             * Either way VMBR itself gets torn down with QEMU - a guest-
+             * initiated reset is one of the few legitimate reasons for
+             * that. Historically this halted instead, to catch confused-
+             * guest / triple-fault resets early, but legitimate Windows
+             * reboots exercise the same path and used to wedge here. */
+            logInfo("guest requested hardware reset via port 0x%x (val=0x%x, %u byte) - forwarding\n",
+                    port, val, bytes);
+            switch (bytes) {
+            case 1: __asm__ volatile("outb %b0, %w1" : : "a"((uint8_t) val), "Nd"(port)); break;
+            case 2: __asm__ volatile("outw %w0, %w1" : : "a"((uint16_t)val), "Nd"(port)); break;
+            case 4: __asm__ volatile("outl %k0, %w1" : : "a"((uint32_t)val), "Nd"(port)); break;
+            }
+            /* The OUT above triggers QEMU's reset path, which with
+             * -no-reboot exits the process before control returns here.
+             * If we do return (no -no-reboot, or a port the host didn't
+             * decode as reset), halt so we don't resume a stale guest. */
             haltForever();
             return;
         }
