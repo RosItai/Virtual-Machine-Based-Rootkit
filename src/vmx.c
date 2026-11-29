@@ -126,13 +126,24 @@ static int vmptrld(uint64_t physAddr) {
  *   VMREAD  value_rm, field_reg   ->  AT&T: vmread  field, value
  * Getting this backwards silently writes/reads the wrong VMCS field
  * with no compile-time or assemble-time signal that anything's wrong. */
+/* Both inline-asm wrappers clobber "memory" even though VMREAD/VMWRITE
+ * touch only the current VMCS, not host memory. Without it, GCC is
+ * free to reorder any surrounding plain-C memory reads/writes across
+ * these calls (the `volatile` only orders them against other volatile
+ * asm). In the exit handler that writes guest-register updates into
+ * *ctx->registers and then calls vmwrite/vmread to decide what to do
+ * next, the write-to-registers could be scheduled AFTER the vmwrite
+ * even though the vmwrite's result depends on the guest register state
+ * - and the asm stub popping that register on resume would then see
+ * the pre-update value. "memory" fences the compiler-level reordering
+ * without touching the hardware. */
 void vmwrite(uint64_t field, uint64_t value) {
     uint8_t fail;
     __asm__ volatile("vmwrite %2, %1\n\t"
                       "setna %0"
                       : "=q"(fail)
                       : "r"(field), "r"(value)
-                      : "cc");
+                      : "cc", "memory");
     if (fail) {
         logError("VMWRITE failed for field %lx\n", field);
     }
@@ -142,7 +153,8 @@ uint64_t vmread(uint64_t field) {
     uint64_t value;
     __asm__ volatile("vmread %1, %0"
                       : "=r"(value)
-                      : "r"(field));
+                      : "r"(field)
+                      : "memory");
     return value;
 }
 
