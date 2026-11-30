@@ -87,6 +87,29 @@ static void recordAllocation(uint64_t base, uint64_t end) {
     }
 }
 
+/* Padding below allocLow so that allocations made AFTER the one
+ * snapshot getVmmReservedRanges takes - every AP's apBringUp call to
+ * allocateMemory, which happens after the BSP has already published
+ * apSharedReady and gone off to VMLAUNCH the guest - still land inside
+ * the range the snapshot recorded.
+ *
+ * Without this, the guest's E820 map and the EPT hide-range both see
+ * [allocLow_at_snapshot, allocHigh] as reserved, but everything BELOW
+ * allocLow_at_snapshot - exactly where the APs then allocate their
+ * runtime state into - is marked usable. Windows's kernel allocates
+ * freely from that area for its own page tables and driver data, and
+ * the writes silently clobber whichever AP's VMCS/VMXON/stack/bitmap
+ * page landed at the collision address. The AP's next VM exit then
+ * reads garbage out of its own VMCS, returns wrong data to the guest,
+ * and BSOD follows minutes later wherever that wrong data is next used.
+ *
+ * Each AP needs: VMXON (4K) + VMCS (4K) + host stack (32K) + MSR
+ * bitmap (4K) + IO bitmap A (4K) + IO bitmap B (4K) = 52KB. MAX_APS
+ * from boot.asm = 8, so 8 * 52KB = 416KB; a 1MB reserve is a comfortable
+ * cushion. On an 8GB guest this is noise, but it is the difference
+ * between occasional SMP BSODs and clean runs. */
+#define VMM_AP_ALLOC_RESERVE (1024ull * 1024ull)
+
 int getVmmReservedRanges(MemoryRange *ranges, int maxRanges) {
     int count = 0;
 
@@ -99,9 +122,18 @@ int getVmmReservedRanges(MemoryRange *ranges, int maxRanges) {
     }
 
     /* The allocations (EPT tables, host stack, VMXON/VMCS, page
-     * tables) are a second, separate range. */
+     * tables) are a second, separate range. The base is padded
+     * downward by VMM_AP_ALLOC_RESERVE so the AP allocations that
+     * will happen in apBringUp after this snapshot still fall inside
+     * the protected range - see the comment on VMM_AP_ALLOC_RESERVE. */
     if (allocHigh != 0 && count < maxRanges) {
-        ranges[count].base = allocLow;
+        uint64_t base = allocLow;
+        if (base > VMM_AP_ALLOC_RESERVE) {
+            base -= VMM_AP_ALLOC_RESERVE;
+        } else {
+            base = 0;
+        }
+        ranges[count].base = base;
         ranges[count].end = allocHigh;
         count++;
     }
