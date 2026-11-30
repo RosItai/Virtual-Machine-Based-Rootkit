@@ -11,5 +11,7 @@ build/
 # Each user downloads/installs their own via tools/install_windows.sh;
 # see the README for the usage flow.
 Win10/
+Iterations/
 *.qcow2
 *.iso
+Iterations/איטרציה 1 - Boot.pptx
