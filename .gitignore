@@ -14,4 +14,6 @@ Win10/
 Iterations/
 *.qcow2
 *.iso
+*.img
+.vscode/
 Iterations/איטרציה 1 - Boot.pptx
