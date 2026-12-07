@@ -369,7 +369,7 @@ the hypervisor's own memory is inaccessible to it:
 - [ ] Hooking ndis.sys driver (to hide future packets)
 - [ ] Write basic network protocols
 - [ ] Hooking kbdclass.sys to get the keyloggs of the guest
-- [ ] Hooking dxgi.sys to get screenshots of the guest desktop
+- [ ] Hooking dxgkrnl.sys to get screenshots of the guest desktop
 - [ ] Building a server with a GUI tha sees the keykoggs of the guests and a screenshot of the desktop when requesting
 
 
