@@ -366,107 +366,15 @@ the hypervisor's own memory is inaccessible to it:
 
 **Next**
 
-- [ ] Re-inject an event interrupted mid-delivery (`IDT_VECTORING_INFO`)
-- [ ] x2APIC virtualization (MSR-based APIC) for the guest
-- [ ] Nest VMBR inside itself — guest hypervisor support
+- [ ] Hooking ndis.sys driver (to hide future packets)
+- [ ] Write basic network protocols
+- [ ] Hooking kbdclass.sys to get the keyloggs of the guest
+- [ ] Hooking dxgi.sys to get screenshots of the guest desktop
+- [ ] Building a server with a GUI tha sees the keykoggs of the guests and a screenshot of the desktop when requesting
+
 
 ---
 
-## War stories
-
-Hard-won bugs this project has already paid for, kept here because every one of them
-cost hours and none showed up where you'd look:
-
-- **A real-mode BIOS `INT` call silently triple-faulting** — leaving protected/long
-  mode doesn't reset `IDTR`, so every BIOS interrupt dispatched through a stale,
-  non-real-mode IDT. Fix: `lidt` a real-mode IVT descriptor first.
-- **A VM entry failing with `0x80000021` while every field looked valid alone** — the
-  TR segment's granularity bit disagreed with its limit. VMX cross-checks *pairs* of
-  fields; each was fine, the pair wasn't.
-- **`VMXON` faulting with no error to read** — `CR0`/`CR4` must satisfy the
-  `IA32_VMX_CR*_FIXED0/1` MSRs, not just `CR4.VMXE`.
-- **A compiled C function `#GP`-ing on entry with the stack "looking fine"** — a
-  32→64-bit `call` that never returns skews `RSP` by 4 bytes; the SysV ABI's 16-byte
-  alignment requirement does the rest. (It's why `and rsp, -16` guards every C call
-  from assembly.)
-- **The bump allocator triple-faulting right after `== Host Paging ==`** — with
-  QEMU `-m 4G` (or more) the E820 ends with a usable region *above* 4 GB, which
-  the "last usable wins" picker happily chose. The boot page tables map only the
-  first 4 GB, so the first `memset()` on that allocation faulted through a
-  never-mapped PDE. Fix: `ALLOC_LIMIT` clamps every region to the paging ceiling.
-- **A Windows guest silently hanging right after it read LBA 2050** — our INT 13h
-  observe stub lived at 0x8000-0x81FF, and Windows's NTFS VBR is 16 sectors
-  loaded contiguously at 0x7C00, so LBA 2050 lands exactly on the stub. The IVT
-  still pointed there, so the next `int 13h` jumped into random VBR bytes and
-  the guest just stopped making progress. Moved the stubs to 0x9F000 (above the
-  VBR's reach, below SeaBIOS's EBDA) and marked the page reserved in the guest E820.
-- **Windows booting almost all the way through protected mode and then QEMU
-  just exiting, no VM-exit, no triple-fault, nothing in the log** — Windows's
-  bootmgr and winload hard-code 0x100000 as their own loader scratch and write
-  there regardless of what the E820 says. The hypervisor used to *link* at 1 MB,
-  so the first write corrupted VMBR's own code, the next VM exit ran on
-  garbage, and nested KVM didn't forward the resulting triple fault back to us.
-  Moved VMBR to 256 MB and now unmap its pages from the EPT so Windows gets a
-  legible EPT violation instead of taking us down with it.
-- **`MEM=8G` reproducing the original "silent crash right after Host Paging"** —
-  `setup_paging` in `paging.asm` is 32-bit code that was walking the physical
-  address in `eax` alone, so every 2 MB PDE past the 4 GB boundary wrapped back
-  to 0 and shadow-mapped the first GB. Carry the high 32 bits in `esi`
-  (`adc esi, 0` after each `add eax, LARGE_PAGE_SIZE`) and write them into the
-  high dword of each PDE.
-- **SeaBIOS leaves non-BSP cores in wait-for-SIPI, not running our code** —
-  checking `IA32_APIC_BASE` bit 8 in boot.asm was enough to *park* APs that do
-  reach it, but SeaBIOS never lets them get there. Phase A of iteration 8 copies
-  a real-mode stub to 0x8000 and uses the Local APIC's ICR to deliver
-  `INIT`-`SIPI`-`SIPI` to each AP the ACPI MADT reports.
-- **`push CS; push IP; retfd` from real mode rebooting the whole VM instantly** —
-  the AP's SS is still real-mode-cached (base 0, 16-bit) when the trampoline
-  runs, and the stack-side plumbing the CPU does mid-`retfd` triple-faulted
-  before any code could print. Replaced with a hand-assembled `o32 jmp far
-  [cs:FLAT(far_ptr)]` (`db 0x66, 0xFF, 0x2E; dw FLAT(far_ptr)`) so the mode
-  switch touches no stack at all.
-- **AP's `LGDT` on the kernel GDT at 256 MB loading garbage** — KVM leaves the
-  A20 line *masked* on APs after SIPI, so any access to 0x10xxxxxx wrapped bit
-  20 into the first megabyte. The real GDT at 0x10000000-ish wasn't actually
-  readable until A20 was on. Fix: two-stage GDT switch. A local 3-entry GDT
-  inside the trampoline blob gets us to 32-bit protected mode, then we unmask
-  A20 with `in/or 0x02/out al, 0x92`, *then* we `LGDT` the kernel's real GDT.
-- **BSP's serial output dying mid-sentence right after it published the handoff
-  flag to the APs** — `initializeVmcs` ran `setupTss()` which executed `LTR
-  GDT_TSS_SEL` on the one shared GDT. The BSP's `LTR` set the TSS descriptor's
-  *busy* bit; the three APs then each ran the same `LTR` on an already-busy
-  descriptor, which per SDM is `#GP(0)`. With no IDT installed the first `#GP`
-  is a triple fault, and three of them within microseconds reset the whole VM
-  before BSP's next `logInfo` could flush. Fix: `setupTss()` is BSP-only now
-  — `initializeVmcs` writes per-CPU VMCS `HOST_TR_*` fields but doesn't
-  re-execute `LTR`, because VM-exit TR reload doesn't check the busy bit.
-- **BSP + 3 APs racing on `allocateMemory` returned the same page to two
-  callers** — the bump allocator mutated `allocLow`/`allocHigh` and the chosen
-  E820 region's remaining length with no lock, so two APs picked the same
-  "top of region" for their VMXON pages. One spinlock around the region
-  pick and the length bump (letting the big `memset` run outside the lock)
-  made it SMP-safe.
-- **Serial log turning into interleaved garbage like `[I32m[NN[INFFOO]F]`** —
-  one serial device, four CPUs hitting `logInfo` concurrently, no lock. Each
-  log function now acquires a single `logLock` spinlock in `debug.c` for the
-  duration of its formatted write, so each line is atomic.
-- **Windows `CRITICAL_PROCESS_DIED` in userspace long after a clean boot** —
-  the first string-I/O emulator used `regs->rcx` as the transfer count
-  unconditionally. For a REP-prefixed `rep insw` that's correct; for a bare
-  `insb` without REP, the count is supposed to be 1 and RCX can be *anything*.
-  A single non-REP `insb` happened to have RCX in the tens of thousands, so
-  we read that many bytes from the port and sprayed them into whatever kernel
-  memory sat after RDI. Windows ran fine until a critical process dereferenced
-  the clobbered bytes. Fix: `count = hasRep ? regs->rcx : 1`.
-- **`DPC_WATCHDOG_VIOLATION` after sign-in on an otherwise working SMP boot** —
-  Windows's kernel budgets 100 ms per DPC. The naive string-I/O emulator walked
-  the guest's 4-level page table and did a single `IN`/`OUT` for *every byte*,
-  which ate through the budget on any multi-MB driver load. Fix: walk the page
-  table **once per 4 KB guest page**, then let the host CPU drive the whole
-  page with one `rep insw`/`rep outsw` instruction — two to three orders of
-  magnitude faster, and Windows reaches the desktop.
-
----
 
 *Personal / course project. Built against the Intel® 64 and IA-32 Architectures
 Software Developer's Manual, Volume 3.*
