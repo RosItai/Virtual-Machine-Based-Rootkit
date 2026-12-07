@@ -11,9 +11,10 @@ build/
 # Each user downloads/installs their own via tools/install_windows.sh;
 # see the README for the usage flow.
 Win10/
-Iterations/
 *.qcow2
 *.iso
 *.img
 .vscode/
-Iterations/איטרציה 1 - Boot.pptx
+
+# User's course materials for each iteration - not part of the hypervisor.
+Iterations/
